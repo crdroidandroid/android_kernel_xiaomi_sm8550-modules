@@ -471,6 +471,25 @@ struct fts_ts_info {
 	bool gpio_has_request;
 
 	struct xiaomi_touch_interface xiaomi_touch;
+
+	/*
+	 * Touch host processing. enable_touch_raw above tells whether the IC is
+	 * in host processing mode (streams frames instead of coordinates).
+	 */
+	int panel_orientation; /* display rotation (orientation is the touch ellipse's) */
+	bool thp_supported; /* THP configured (DT or thp= module parameter) */
+	bool thp_host; /* the THP daemon is attached and owns the input device */
+	struct mutex thp_mutex; /* serialises IC mode switches */
+	struct work_struct thp_sync_work; /* applies thp_host to the IC */
+	bool thp_ic_dirty; /* the IC was reset, its mode must be re-applied */
+	int thp_sync_retries;
+	ktime_t thp_irq_time; /* CLOCK_REALTIME of the last interrupt */
+	u64 thp_frame_cnt;
+	int thp_rate; /* report rate requested by the daemon (Hz), 0 if none */
+	int thp_calibration; /* calibration flags requested by the daemon */
+	bool thp_fod_down;
+	u32 thp_crc_errors;
+	u32 thp_read_errors;
 };
 
 extern int fts_chip_powercycle(struct fts_ts_info *info);

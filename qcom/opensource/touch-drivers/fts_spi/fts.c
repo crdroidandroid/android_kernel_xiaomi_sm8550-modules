@@ -82,6 +82,7 @@
 #include "fts_lib/ftsTime.h"
 #include "fts_lib/ftsTool.h"
 #include <linux/power_supply.h>
+#include <asm/unaligned.h>
 #include <linux/rtc.h>
 #include <linux/time.h>
 #include <linux/time64.h>
@@ -165,6 +166,16 @@ struct fts_ts_info *fts_info;
 
 static int fts_init_sensing(struct fts_ts_info *info);
 static int fts_mode_handler(struct fts_ts_info *info, int force);
+static bool fts_thp_read_frame(struct fts_ts_info *info);
+static void fts_thp_ic_reset(struct fts_ts_info *info);
+static int __fts_enable_thp_onoff(int enable);
+static int fts_up_interrups_mode(struct fts_ts_info *info, int enable);
+static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation);
+
+static int thp = -1;
+module_param(thp, int, 0444);
+MODULE_PARM_DESC(thp,
+		 "Touch host processing: -1 = as the device tree says, 0 = off, 1 = on");
 static int fts_chip_initialization(struct fts_ts_info *info, int init_type);
 static irqreturn_t fts_event_handler(int irq, void *ts_info);
 static int fts_enable_reg(struct fts_ts_info *info, bool enable);
@@ -197,7 +208,8 @@ void release_all_touches(struct fts_ts_info *info)
 	unsigned int type = MT_TOOL_FINGER;
 	int i;
 
-	if (info->enable_touch_raw)
+	/* The THP daemon owns the slots while it reports through host mode. */
+	if (info->thp_host && info->enable_touch_raw)
 		return;
 
 	for (i = 0; i < TOUCH_ID_MAX; i++) {
@@ -2594,43 +2606,46 @@ int fts_enable_touch_delta(bool en)
 	return 0;
 }
 
-void fts_enable_thp_onoff(int enable)
+/*
+ * Switch the IC between host processing (frames) and on-chip coordinates.
+ * The irq must be disabled. Sensing is always turned back on, even if the
+ * mode switch itself failed; enable_touch_raw only changes on success.
+ */
+static int __fts_enable_thp_onoff(int enable)
 {
 	u8 cmd_off[] = { 0xa0, 0x00, 0x00 };
 	u8 cmd_on[] = { 0xa0, 0x00, 0x01 };
 	u8 thp[] = { 0xc0, 0x21, 0x00 };
-	int res = OK;
+	int res, ret;
 
 	logError(1, "%s %s: on:%d\n", tag, __func__, enable);
 
-	fts_disableInterrupt();
 	res = fts_write_dma_safe(cmd_off, ARRAY_SIZE(cmd_off));
-	if (res < OK) {
-		logError(1, "%s %s: cmd_off write failed...ERROR %08X !\n", tag,
-			 __func__, res);
-		return;
+	if (res >= OK) {
+		thp[2] = enable ? 0 : 1;
+		res = fts_write_dma_safe(thp, ARRAY_SIZE(thp));
+		if (res >= OK)
+			fts_info->enable_touch_raw = enable;
 	}
+	ret = fts_write_dma_safe(cmd_on, ARRAY_SIZE(cmd_on));
+	if (res >= OK)
+		res = ret;
+	if (res < OK)
+		logError(1, "%s %s: failed...ERROR %08X !\n", tag, __func__,
+			 res);
+	return res;
+}
 
-	thp[2] = enable ? 0 : 1;
-	res = fts_write_dma_safe(thp, ARRAY_SIZE(thp));
-	if (res < OK) {
-		logError(1, "%s %s: thp write failed...ERROR %08X !\n", tag,
-			 __func__, res);
-		return;
-	}
-	fts_info->enable_touch_raw = enable;
+int fts_enable_thp_onoff(int enable)
+{
+	int res;
 
-	res = fts_write_dma_safe(cmd_on, ARRAY_SIZE(cmd_on));
-	if (res < OK) {
-		logError(1, "%s %s: cmd_on write failed...ERROR %08X !\n", tag,
-			 __func__, res);
-		return;
-	}
-
+	fts_disableInterrupt();
+	res = __fts_enable_thp_onoff(enable);
 	msleep(12);
 	fts_enableInterrupt();
 
-	return;
+	return res;
 }
 
 int fts_hover_auto_tune(struct fts_ts_info *info)
@@ -3863,6 +3878,7 @@ static void fts_error_event_handler(struct fts_ts_info *info,
 				 "%s %s Cannot restore the device ERROR %08X\n",
 				 tag, __func__, error);
 		}
+		fts_thp_ic_reset(info);
 	} break;
 	case EVT_TYPE_ERROR_WATCHDOG: {
 		dumpErrorInfo(NULL, 0);
@@ -3875,6 +3891,7 @@ static void fts_error_event_handler(struct fts_ts_info *info,
 				 "%s %s Cannot reset the device ERROR %08X\n",
 				 tag, __func__, error);
 		}
+		fts_thp_ic_reset(info);
 	} break;
 	}
 }
@@ -3902,6 +3919,7 @@ static void fts_controller_ready_event_handler(struct fts_ts_info *info,
 			 "%s %s Cannot restore the device status ERROR %08X\n",
 			 tag, __func__, error);
 	}
+	fts_thp_ic_reset(info);
 }
 
 /**
@@ -4487,6 +4505,17 @@ static void fts_ts_sleep_work(struct work_struct *work)
 }
 
 /**
+ * Hard irq handler: timestamps the interrupt, which marks the end of a scan.
+ */
+static irqreturn_t fts_hardirq_handler(int irq, void *ts_info)
+{
+	struct fts_ts_info *info = ts_info;
+
+	info->thp_irq_time = ktime_get_real();
+	return IRQ_WAKE_THREAD;
+}
+
+/**
  * Bottom Half Interrupt Handler function
  * This handler is called each time there is at least one new event in the FIFO and the interrupt pin of the IC goes low.
  * It will read all the events from the FIFO and dispatch them to the proper event handler according the event ID
@@ -4541,6 +4570,11 @@ static irqreturn_t fts_event_handler(int irq, void *ts_info)
 #endif
 	info->temp_touch_id = 0;
 	cpu_latency_qos_add_request(&info->pm_qos_req_irq, 0);
+
+	/* In host processing mode the IC sends frames, events only on demand. */
+	if (info->enable_touch_raw && !fts_thp_read_frame(info))
+		goto out;
+
 	error = fts_writeReadU8UX(regAdd, 0, 0, data, FIFO_EVENT_SIZE,
 				  DUMMY_FIFO);
 	events_remaining = data[EVENTS_REMAINING_POS] & EVENTS_REMAINING_MASK;
@@ -4590,6 +4624,7 @@ static irqreturn_t fts_event_handler(int irq, void *ts_info)
 		lpm_disable_for_dev(false, EVENT_INPUT);
 #endif
 
+out:
 	cpu_latency_qos_remove_request(&info->pm_qos_req_irq);
 	pm_relax(info->dev);
 	return IRQ_HANDLED;
@@ -4823,6 +4858,8 @@ int fts_fw_update(struct fts_ts_info *info, const char *fw_name, int force)
 			tag, error);
 	}
 
+	fts_thp_ic_reset(info);
+
 	logError(1, "%s Fw Update Finished! error = %08X\n", tag, error);
 	return error;
 }
@@ -4927,7 +4964,8 @@ static int fts_interrupt_install(struct fts_ts_info *info)
 	/* disable interrupts in any case */
 	error = fts_disableInterrupt();
 	logError(1, "%s Interrupt Mode\n", tag);
-	if (request_threaded_irq(info->client->irq, NULL, fts_event_handler,
+	if (request_threaded_irq(info->client->irq, fts_hardirq_handler,
+				 fts_event_handler,
 				 info->board->irq_flags, FTS_TS_DRV_NAME,
 				 info)) {
 		logError(1, "%s Request irq failed\n", tag);
@@ -5609,15 +5647,26 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 		fts_info->nonui_status = value;
 		break;
 	case TOUCH_MODE_REPORT_RATE:
-		fts_set_report_rate(fts_info, value);
+		if (fts_info->thp_host) {
+			/* The daemon owns the IC rate: high rate is its game mode. */
+			fts_info->reprot_rate = !!value;
+			xiaomi_touch_thp_send(XIAOMI_THP_MODE_GAME, !!value);
+		} else {
+			fts_set_report_rate(fts_info, value);
+		}
 		goto exit;
 	case TOUCH_MODE_ORIENTATION:
-		fts_info->orientation = value;
+		fts_info->panel_orientation = value;
 		fts_update_grip_mode(fts_info, value);
+		if (fts_info->thp_host)
+			xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION, value);
 		goto exit;
     case TOUCH_MODE_GRIP_REJECTION:
         fts_info->grip_rejection_enabled = !!value;
-        fts_update_grip_mode(fts_info, fts_info->orientation);
+        fts_update_grip_mode(fts_info, fts_info->panel_orientation);
+        if (fts_info->thp_host)
+            xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
+                                  fts_info->grip_rejection_enabled ? 2 : 0);
         goto exit;
     default:
         logError(1,
@@ -5649,7 +5698,7 @@ static int fts_get_mode_value(void *private, enum touch_mode mode)
 	case TOUCH_MODE_REPORT_RATE:
 		return fts_info->reprot_rate;
 	case TOUCH_MODE_ORIENTATION:
-		return fts_info->orientation;
+		return fts_info->panel_orientation;
     case TOUCH_MODE_GRIP_REJECTION:
         return fts_info->grip_rejection_enabled;
     default:
@@ -5719,6 +5768,427 @@ static int fts_up_interrups_mode(struct fts_ts_info *info, int enable)
 }
 
 /**
+ * @defgroup thp Touch host processing
+ * With THP the IC streams raw capacitance frames and Xiaomi's daemon
+ * (touch_report) computes the touches, writing them back into our input
+ * device. The xiaomi_touch module provides the daemon interface; this part
+ * moves frames from the IC into it and executes the daemon's commands.
+ *
+ * The IC only switches to host processing once the daemon has attached and
+ * returns to on-chip coordinates when it detaches or stalls, so touch keeps
+ * working without the daemon. All IC mode changes run in fts_thp_sync_work()
+ * on the ordered event_wq, serialised with resume and suspend.
+ * @{
+ */
+
+/* Frame layout handed to the daemon: host header followed by the IC frame. */
+struct fts_thp_frame_hdr {
+	s64 time_ns; /* CLOCK_REALTIME of the frame's interrupt */
+	u64 frame_cnt;
+	u32 fod_pressed;
+	s32 tracking_id;
+};
+
+#define THP_HOST_HDR_SIZE sizeof(struct fts_thp_frame_hdr)
+#define THP_IC_HDR_SIZE 0x40
+#define THP_IC_CRC_OFFSET 0x04 /* CRC32 of the IC frame from THP_IC_CRC_START */
+#define THP_IC_CRC_START 0x14
+#define THP_IC_EVENT_OFFSET 0x16 /* non-zero: the FIFO holds events as well */
+#define THP_IC_FRAME_ADDR 0x20010000
+#define THP_FRAME_MIN_SIZE 0x670 /* the daemon copies this much per frame */
+
+static_assert(THP_HOST_HDR_SIZE == 0x18);
+
+static int fts_thp_frame_len(void)
+{
+	return THP_IC_HDR_SIZE +
+	       (getForceLen() + getSenseLen() + getForceLen() * getSenseLen()) *
+		       2;
+}
+
+/* CRC32, polynomial 0xE89061DB, no reflection, init 0, over LE words MSB first. */
+static u32 fts_thp_crc32(const u8 *data, int words)
+{
+	u32 crc = 0;
+	int i, j, k;
+
+	for (i = 0; i < words; i++) {
+		u32 word = get_unaligned_le32(data + i * 4);
+
+		for (j = 3; j >= 0; j--) {
+			crc ^= ((word >> (j * 8)) & 0xFF) << 24;
+			for (k = 0; k < 8; k++)
+				crc = (crc & BIT(31)) ? (crc << 1) ^ CRC32_POLYNOMIAL :
+							crc << 1;
+		}
+	}
+	return crc;
+}
+
+static bool fts_thp_frame_valid(const u8 *ic, int len)
+{
+	/* An all-zero header is not a frame (and would pass a zero CRC). */
+	if (!memchr_inv(ic, 0, THP_IC_HDR_SIZE))
+		return false;
+	if ((len - THP_IC_CRC_START) % 4)
+		return true;
+	return fts_thp_crc32(ic + THP_IC_CRC_START,
+			     (len - THP_IC_CRC_START) / 4) ==
+	       get_unaligned_le32(ic + THP_IC_CRC_OFFSET);
+}
+
+static int fts_thp_clear_interrupt(void)
+{
+	u8 cmd[6] = { 0xFA, 0x20, 0x00, 0x00, 0x29, 0x02 };
+
+	return fts_write_dma_safe(cmd, ARRAY_SIZE(cmd));
+}
+
+/*
+ * Read one frame from the IC straight into the daemon's frame ring.
+ * Runs in the irq thread. Returns whether the FIFO has to be read as well.
+ */
+static bool fts_thp_read_frame(struct fts_ts_info *info)
+{
+	struct fts_thp_frame_hdr *hdr;
+	struct input_mt *mt = info->input_dev->mt;
+	const int len = fts_thp_frame_len();
+	size_t total = THP_HOST_HDR_SIZE + len;
+	size_t cap;
+	u8 *frame, *ic;
+	bool fifo = true;
+	int ret, tries;
+
+	frame = xiaomi_touch_thp_frame_begin(&cap);
+	if (!frame) {
+		/* Not attached: the frame still has to be read to clear it. */
+		frame = (u8 *)&info->thp_frame;
+		cap = sizeof(info->thp_frame);
+	}
+	if (total > cap) {
+		pr_err_ratelimited("%s %s: frame of %d bytes does not fit\n",
+				   tag, __func__, len);
+		fts_thp_clear_interrupt();
+		return true;
+	}
+
+	ic = frame + THP_HOST_HDR_SIZE;
+	for (tries = 0; tries < 2; tries++) {
+		ret = fts_writeReadU8UX(FTS_CMD_FRAMEBUFFER_R, BITS_16,
+					THP_IC_FRAME_ADDR, ic, len,
+					DUMMY_FRAMEBUFFER);
+		if (ret < OK || fts_thp_frame_valid(ic, len))
+			break;
+		info->thp_crc_errors++;
+	}
+	fts_thp_clear_interrupt();
+
+	if (ret < OK) {
+		info->thp_read_errors++;
+		pr_err_ratelimited("%s %s: error while reading frame %08X\n",
+				   tag, __func__, ret);
+		total = 0;
+	} else if (tries == 2) {
+		pr_err_ratelimited("%s %s: invalid frame (%u so far)\n", tag,
+				   __func__, info->thp_crc_errors);
+		total = 0;
+	} else {
+		fifo = ic[THP_IC_EVENT_OFFSET] != 0;
+
+		hdr = (struct fts_thp_frame_hdr *)frame;
+		hdr->time_ns = ktime_to_ns(info->thp_irq_time);
+		hdr->frame_cnt = info->thp_frame_cnt;
+		hdr->fod_pressed = info->thp_fod_down;
+		hdr->tracking_id = -1;
+		if (mt) {
+			hdr->tracking_id = input_mt_get_value(
+				&mt->slots[READ_ONCE(mt->slot)],
+				ABS_MT_TRACKING_ID);
+			if (hdr->tracking_id < 0)
+				hdr->tracking_id = -1;
+		}
+		if (total < THP_FRAME_MIN_SIZE && THP_FRAME_MIN_SIZE <= cap) {
+			memset(frame + total, 0, THP_FRAME_MIN_SIZE - total);
+			total = THP_FRAME_MIN_SIZE;
+		}
+	}
+	/* Counted per frame the IC produced, so the daemon notices drops. */
+	info->thp_frame_cnt++;
+
+	if (frame != (u8 *)&info->thp_frame)
+		xiaomi_touch_thp_frame_commit(total);
+
+	return fifo;
+}
+
+static bool fts_thp_ic_awake(struct fts_ts_info *info)
+{
+	return info->enable_touch_raw && info->resume_bit &&
+	       !info->sensor_sleep;
+}
+
+static int fts_thp_write(const char *what, u8 *cmd, int len)
+{
+	int ret = fts_write_dma_safe(cmd, len);
+
+	if (ret < OK)
+		logError(1, "%s %s: %s failed: %08X\n", tag, __func__, what,
+			 ret);
+	return ret;
+}
+
+static void fts_thp_lock_scan_mode(int mode)
+{
+	u8 lock[3] = { 0xA0, 0x03, 0x00 };
+	u8 always_send[3] = { 0xC0, 0x1E, 0x00 };
+
+	if (mode == 1) /* doze */
+		lock[2] = 0x12;
+	else if (mode == 2) /* active, frames even without touches */
+		always_send[2] = 0x01;
+
+	if (fts_thp_write("lock scan mode", lock, sizeof(lock)) >= OK)
+		fts_thp_write("always send", always_send, sizeof(always_send));
+}
+
+static void fts_thp_set_rate(int hz)
+{
+	u8 cmd[3] = { 0xC0, 0x20, hz == 240 };
+
+	fts_thp_write("report rate", cmd, sizeof(cmd));
+}
+
+/* bit 3: water, bit 2: glove; anything else selects the default tuning. */
+static void fts_thp_set_calibration(int flags)
+{
+	u8 fcal[8] = { 0xC0, 0x1B, 0x78, 0x00, 0x01, 0x64, 0x00, 0x00 };
+	u8 acal1[7] = { 0xC0, 0x1C, 0xEE, 0x5E, 0x01, 0xB8, 0x01 };
+	u8 acal2[6] = { 0xC0, 0x1D, 0xC8, 0x00, 0x5E, 0x01 };
+	u8 self_filter[3] = { 0xC0, 0x1F, 0x01 };
+
+	if (flags & BIT(3)) {
+		acal1[2] = 0xFF;
+		self_filter[2] = 0x00;
+	} else if (flags & BIT(2)) {
+		acal1[2] = 0xFE;
+		acal1[5] = 0x2C;
+		acal2[2] = 0x96;
+		acal2[4] = 0xC8;
+		acal2[5] = 0x00;
+	}
+
+	/* Like stock, stop at the first failure. */
+	if (fts_thp_write("fcal", fcal, sizeof(fcal)) < OK ||
+	    fts_thp_write("acal1", acal1, sizeof(acal1)) < OK ||
+	    fts_thp_write("acal2", acal2, sizeof(acal2)) < OK)
+		return;
+	fts_thp_write("self filter", self_filter, sizeof(self_filter));
+}
+
+static void fts_thp_self_cap_scan(int enable)
+{
+	u8 cmd[3] = { 0xC0, 0x27, enable };
+
+	fts_thp_write("self cap scan", cmd, sizeof(cmd));
+}
+
+/* Apply the daemon's IC settings after the IC entered host processing. */
+static void fts_thp_apply_host_state(struct fts_ts_info *info)
+{
+	fts_up_interrups_mode(info, 1);
+	if (info->thp_rate)
+		fts_thp_set_rate(info->thp_rate);
+	fts_thp_set_calibration(info->thp_calibration);
+}
+
+/* Tell the daemon about state it cannot read itself. */
+static void fts_thp_replay_state(struct fts_ts_info *info)
+{
+	xiaomi_touch_thp_send(XIAOMI_THP_MODE_GAME, info->reprot_rate > 0);
+	xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION,
+			      info->panel_orientation);
+	xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
+			      info->grip_rejection_enabled ? 2 : 0);
+#ifdef CONFIG_FTS_POWERSUPPLY_CB
+	if (info->charging_status >= 0)
+		xiaomi_touch_thp_send(XIAOMI_THP_HAL_CHARGING_STATUS,
+				      info->charging_status);
+#endif
+}
+
+/* Put the IC back into on-chip coordinate reporting, like a resume does. */
+static void fts_thp_restore_onchip(struct fts_ts_info *info)
+{
+	fts_disableInterrupt();
+	fts_system_reset();
+	release_all_touches(info);
+	fts_mode_handler(info, 0);
+	msleep(12);
+#ifdef CONFIG_FTS_POWERSUPPLY_CB
+	if (info->charging_status >= 0)
+		fts_write_charge_status(info->charging_status);
+#endif
+	fts_enableInterrupt();
+	fts_enable_thp_onoff(0);
+	if (info->reprot_rate >= 0)
+		fts_set_report_rate(info, info->reprot_rate);
+#ifdef FTS_XIAOMI_TOUCHFEATURE
+	fts_update_grip_mode(info, info->panel_orientation);
+#endif
+}
+
+/*
+ * Bring the IC mode in line with thp_host. While suspended, switches are left
+ * to the resume work, which applies thp_host itself.
+ */
+static void fts_thp_sync_work(struct work_struct *work)
+{
+	struct fts_ts_info *info =
+		container_of(work, struct fts_ts_info, thp_sync_work);
+	bool reset;
+	int ret;
+
+	mutex_lock(&info->thp_mutex);
+	reset = xchg(&info->thp_ic_dirty, false);
+	if (!info->probe_ok || !info->enable_thp_fw)
+		goto out;
+
+	if (!info->resume_bit || info->sensor_sleep) {
+		/* Hand back whatever a detached daemon left pressed. */
+		if (!info->thp_host)
+			release_all_touches(info);
+		goto out;
+	}
+
+	if (info->thp_host) {
+		if (info->enable_touch_raw && !reset)
+			goto out;
+		/* End on-chip touches with the irq off, then switch. */
+		fts_disableInterrupt();
+		release_all_touches(info);
+		ret = __fts_enable_thp_onoff(1);
+		msleep(12);
+		fts_enableInterrupt();
+		if (ret < OK) {
+			logError(1, "%s %s: switch to host mode failed: %08X\n",
+				 tag, __func__, ret);
+			goto out;
+		}
+		fts_thp_apply_host_state(info);
+	} else if (info->enable_touch_raw) {
+		fts_thp_restore_onchip(info);
+	} else if (reset) {
+		fts_enable_thp_onoff(0);
+		if (info->reprot_rate >= 0)
+			fts_set_report_rate(info, info->reprot_rate);
+	}
+
+	/* Retry a failed switch a few times; resume tries again anyway. */
+	if (info->resume_bit && !info->sensor_sleep &&
+	    info->thp_host != info->enable_touch_raw) {
+		if (info->thp_sync_retries++ < 3) {
+			info->thp_ic_dirty = true;
+			queue_work(info->event_wq, &info->thp_sync_work);
+		}
+	} else {
+		info->thp_sync_retries = 0;
+	}
+out:
+	logError(1, "%s %s: daemon %s, IC mode %s\n", tag, __func__,
+		 info->thp_host ? "attached" : "detached",
+		 info->enable_touch_raw ? "host" : "on-chip");
+	mutex_unlock(&info->thp_mutex);
+}
+
+static void fts_thp_host_attach(void *private, bool attached)
+{
+	struct fts_ts_info *info = private;
+
+	mutex_lock(&info->thp_mutex);
+	info->thp_host = attached;
+	mutex_unlock(&info->thp_mutex);
+
+	queue_work(info->event_wq, &info->thp_sync_work);
+	flush_work(&info->thp_sync_work);
+
+	if (attached)
+		fts_thp_replay_state(info);
+}
+
+static int fts_thp_cmd(void *private, int cmd, int value)
+{
+	struct fts_ts_info *info = private;
+	int ret = 0;
+
+	logError(0, "%s %s: cmd %d value %d\n", tag, __func__, cmd, value);
+
+	mutex_lock(&info->thp_mutex);
+	switch (cmd) {
+	case XIAOMI_THP_LOCK_SCAN_MODE:
+		if (fts_thp_ic_awake(info))
+			fts_thp_lock_scan_mode(value);
+		break;
+	case XIAOMI_THP_FOD_DOWNUP:
+		/* Only reported back in the frame header; UDFPS uses its own path. */
+		info->thp_fod_down = !!value;
+		break;
+	case XIAOMI_THP_SELF_CAP_SCAN:
+		if (fts_thp_ic_awake(info) && (value == 0 || value == 1))
+			fts_thp_self_cap_scan(value);
+		break;
+	case XIAOMI_THP_REPORT_POINT_SWITCH:
+		/* The IC mode follows the daemon's presence, not requests. */
+		logError(1, "%s %s: ignoring report point switch\n", tag,
+			 __func__);
+		break;
+	case XIAOMI_THP_HAL_REPORT_RATE:
+		info->thp_rate = value;
+		if (fts_thp_ic_awake(info))
+			fts_thp_set_rate(value);
+		break;
+	case XIAOMI_THP_CALIBRATION:
+		info->thp_calibration = value;
+		if (fts_thp_ic_awake(info))
+			fts_thp_set_calibration(value);
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+		break;
+	}
+	mutex_unlock(&info->thp_mutex);
+
+	return ret;
+}
+
+static int fts_thp_tx_num(void *private)
+{
+	return getForceLen();
+}
+
+static int fts_thp_rx_num(void *private)
+{
+	return getSenseLen();
+}
+
+static const struct xiaomi_touch_thp_ops fts_thp_ops = {
+	.cmd = fts_thp_cmd,
+	.host_attach = fts_thp_host_attach,
+	.tx_num = fts_thp_tx_num,
+	.rx_num = fts_thp_rx_num,
+};
+
+/* The IC reset itself or was reset: its THP mode is back to the default. */
+static void fts_thp_ic_reset(struct fts_ts_info *info)
+{
+	if (!info->enable_thp_fw || !info->probe_ok)
+		return;
+	info->thp_ic_dirty = true;
+	queue_work(info->event_wq, &info->thp_sync_work);
+}
+
+/** @}*/
+
+/**
  * Resume work function which perform a system reset, clean all the touches from the linux input system and prepare the ground for enabling the sensing
  */
 static void fts_resume_work(struct work_struct *work)
@@ -5749,6 +6219,7 @@ static void fts_resume_work(struct work_struct *work)
 		}
 	}
 
+	mutex_lock(&info->thp_mutex);
 	info->resume_bit = 1;
 
 	fts_disableInterrupt();
@@ -5778,18 +6249,22 @@ static void fts_resume_work(struct work_struct *work)
 #endif
 	fts_enableInterrupt();
 
-	if (!info->enable_touch_raw && info->enable_thp_fw) {
-		fts_enable_thp_onoff(0);
-	}
-	if (info->reprot_rate >= 0) {
+	/* The IC mode follows the THP daemon's presence. */
+	info->thp_ic_dirty = false;
+	if (info->enable_thp_fw)
+		fts_enable_thp_onoff(info->thp_host);
+	if (info->enable_touch_raw) {
+		/* Like stock, start from the default calibration; the daemon re-sends it. */
+		info->thp_calibration = 0;
+		fts_thp_apply_host_state(info);
+	} else if (info->reprot_rate >= 0) {
 		fts_set_report_rate(info, info->reprot_rate);
 	}
 #ifdef FTS_XIAOMI_TOUCHFEATURE
-	fts_update_grip_mode(info, info->orientation);
+	fts_update_grip_mode(info, info->panel_orientation);
 #endif
-	if (info->enable_touch_raw) {
-		fts_up_interrups_mode(info, 1);
-	}
+	mutex_unlock(&info->thp_mutex);
+	xiaomi_touch_set_suspend_state(false);
 
 	pm_relax(info->dev);
 }
@@ -5832,6 +6307,7 @@ static void fts_suspend_work(struct work_struct *work)
 		return;
 	}
 */
+	mutex_lock(&info->thp_mutex);
 	info->resume_bit = 0;
 
 #ifdef CONFIG_SECURE_TOUCH
@@ -5845,6 +6321,8 @@ static void fts_suspend_work(struct work_struct *work)
 	info->sensor_sleep = true;
 	if (info->gesture_enabled || fts_need_enter_lp_mode())
 		fts_enableInterrupt();
+	mutex_unlock(&info->thp_mutex);
+	xiaomi_touch_set_suspend_state(true);
 #ifdef CONFIG_FTS_BOOST
 	lpm_disable_for_dev(false, EVENT_INPUT);
 #endif
@@ -6135,6 +6613,9 @@ static void fts_power_supply_work(struct work_struct *work)
 	if (charging_status != fts_info->charging_status ||
 	    fts_info->charging_status < 0) {
 		fts_info->charging_status = charging_status;
+		if (fts_info->thp_host)
+			xiaomi_touch_thp_send(XIAOMI_THP_HAL_CHARGING_STATUS,
+					      charging_status);
 		if (fts_info->tp_pm_suspend) {
 			logError(
 				1,
@@ -7595,6 +8076,8 @@ static int fts_probe(struct spi_device *client)
 	}
 
 	mutex_init(&info->fod_mutex);
+	mutex_init(&info->thp_mutex);
+	INIT_WORK(&info->thp_sync_work, fts_thp_sync_work);
 	INIT_WORK(&info->resume_work, fts_resume_work);
 	INIT_WORK(&info->suspend_work, fts_suspend_work);
 	INIT_WORK(&info->sleep_work, fts_ts_sleep_work);
@@ -7892,24 +8375,39 @@ static int fts_probe(struct spi_device *client)
 #ifdef FTS_XIAOMI_TOUCHFEATURE
 	INIT_WORK(&info->switch_mode_work, fts_switch_mode_work);
 
+	/* Start with on-chip coordinates until the THP daemon attaches. */
+	info->thp_supported = thp < 0 ? info->board->support_thp : thp > 0;
+	info->enable_touch_delta = 1;
+	info->enable_thp_fw = info->board->support_thp_fw || info->thp_supported;
+	info->enable_touch_raw = false;
+	if (info->enable_thp_fw)
+		fts_enable_thp_onoff(0);
+	logError(1, "%s THP: %s, firmware support: %d\n", tag,
+		 info->thp_supported ? "on" : "off", info->enable_thp_fw);
+
 	info->xiaomi_touch.set_mode_value = fts_set_cur_value;
 	info->xiaomi_touch.get_mode_value = fts_get_mode_value;
+	info->xiaomi_touch.thp = info->thp_supported ? &fts_thp_ops : NULL;
 	info->xiaomi_touch.private = info;
-	register_xiaomi_touch_client(TOUCH_ID_PRIMARY, &info->xiaomi_touch);
-#endif
-
-	fts_info->enable_touch_delta = 1;
-	fts_info->enable_thp_fw = fts_info->board->support_thp_fw;
-	fts_info->enable_touch_raw = fts_info->board->support_thp;
-	if (!fts_info->board->support_thp && fts_info->board->support_thp_fw) {
-		fts_enable_thp_onoff(0);
+	error = register_xiaomi_touch_client(TOUCH_ID_PRIMARY,
+					     &info->xiaomi_touch);
+	if (error && info->thp_supported) {
+		logError(1, "%s THP registration failed: %d\n", tag, error);
+		info->thp_supported = false;
+		info->xiaomi_touch.thp = NULL;
+		register_xiaomi_touch_client(TOUCH_ID_PRIMARY,
+					     &info->xiaomi_touch);
 	}
+#endif
 
 #ifndef FW_UPDATE_ON_PROBE
 	queue_delayed_work(info->fwu_workqueue, &info->fwu_work,
 			   msecs_to_jiffies(EXP_FN_WORK_DELAY_MS));
 #endif
 	info->probe_ok = true;
+	/* A daemon may have attached before probe_ok was set. */
+	if (info->thp_supported)
+		queue_work(info->event_wq, &info->thp_sync_work);
 
 	logError(1, "%s Probe Finished! \n", tag);
 	return OK;
@@ -8000,6 +8498,34 @@ static int fts_remove(struct spi_device *client)
 
 	struct fts_ts_info *info = dev_get_drvdata(&(client->dev));
 
+	/* From here on resume, suspend and THP sync work are no-ops. */
+	info->probe_ok = false;
+
+	/* Stop everything that could call back into the driver. */
+	unregister_xiaomi_touch_client(TOUCH_ID_PRIMARY);
+#if defined(CONFIG_DRM)
+	cancel_delayed_work_sync(&info->panel_notifier_register_work);
+	if (active_panel && info->notifier_cookie)
+		panel_event_notifier_unregister(info->notifier_cookie);
+#endif
+#ifdef CONFIG_FTS_BL_CB
+	backlight_unregister_notifier(&info->bl_notifier);
+#endif
+#ifdef CONFIG_FTS_POWERSUPPLY_CB
+	power_supply_unreg_notifier(&info->power_supply_notifier);
+	cancel_delayed_work_sync(&info->power_supply_work);
+#endif
+#ifdef FTS_XIAOMI_TOUCHFEATURE
+	cancel_work_sync(&info->switch_mode_work);
+#endif
+	flush_workqueue(info->event_wq);
+
+	/* Leave the IC reporting coordinates for whoever probes next. */
+	mutex_lock(&info->thp_mutex);
+	if (info->enable_touch_raw && info->resume_bit)
+		fts_enable_thp_onoff(0);
+	mutex_unlock(&info->thp_mutex);
+
 	fts_proc_remove();
 	if (info->tp_lockdown_info_proc)
 		remove_proc_entry(FTS_TP_LOCKDOWN_INFO_NAME, NULL);
@@ -8014,38 +8540,30 @@ static int fts_remove(struct spi_device *client)
 	info->tp_data_dump_proc = NULL;
 	info->tp_fw_version_proc = NULL;
 
-	unregister_xiaomi_touch_client(TOUCH_ID_PRIMARY);
-
 	/* sysfs stuff */
 	sysfs_remove_group(&client->dev.kobj, &info->attrs);
 	/* remove interrupt and event handlers */
 	fts_interrupt_uninstall(info);
-#ifdef CONFIG_FTS_BL_CB
-	backlight_unregister_notifier(&info->bl_notifier);
-#endif
-#if defined(CONFIG_DRM)
-	if (active_panel && info->notifier_cookie)
-		panel_event_notifier_unregister(info->notifier_cookie);
-#endif
-	/* unregister the device */
-	input_unregister_device(info->input_dev);
 
-	/* Remove the work thread */
+	/* Drain the work threads before the input device goes away. */
 	destroy_workqueue(info->event_wq);
+	destroy_workqueue(info->irq_wq);
 	destroy_workqueue(info->fps_wq);
 #ifndef FW_UPDATE_ON_PROBE
 	destroy_workqueue(info->fwu_workqueue);
 #endif
-#ifdef FTS_XIAOMI_TOUCHFEATURE
-	destroy_workqueue(info->touch_feature_wq);
-#endif
+	/* touch_feature_wq is never allocated; destroying NULL oopses. */
+	if (info->touch_feature_wq)
+		destroy_workqueue(info->touch_feature_wq);
+
+	input_unregister_device(info->input_dev);
+
 	device_destroy(info->fts_tp_class, DCHIP_ID_0);
-	/*
 	class_destroy(info->fts_tp_class);
 	info->fts_tp_class = NULL;
-*/
 	if (info->debugfs)
-		debugfs_remove(info->debugfs);
+		debugfs_remove_recursive(info->debugfs);
+	device_init_wakeup(&client->dev, 0);
 
 	fts_enable_reg(info, false);
 	fts_get_reg(info, false);
