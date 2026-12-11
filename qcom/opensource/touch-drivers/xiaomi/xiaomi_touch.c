@@ -9,6 +9,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include "xiaomi_touch.h"
+#include "xiaomi_touch_thp.h"
 
 #include <linux/fs.h>
 #include <linux/device.h>
@@ -107,8 +108,19 @@ struct touch_mode_attribute {
 int register_xiaomi_touch_client(enum touch_id touch_id,
 				 struct xiaomi_touch_interface *interface)
 {
+	int ret;
+
 	if (touch_id >= TOUCH_ID_NUM || interfaces[touch_id])
 		return -EINVAL;
+
+	if (interface->thp) {
+		if (touch_id != TOUCH_ID_PRIMARY)
+			return -EINVAL;
+		ret = xiaomi_touch_thp_register(interface);
+		if (ret)
+			return ret;
+	}
+
 	interfaces[touch_id] = interface;
 
 	return 0;
@@ -119,6 +131,9 @@ int unregister_xiaomi_touch_client(enum touch_id touch_id)
 {
 	if (touch_id >= TOUCH_ID_NUM)
 		return -EINVAL;
+
+	if (interfaces[touch_id] && interfaces[touch_id]->thp)
+		xiaomi_touch_thp_unregister();
 	interfaces[touch_id] = NULL;
 
 	return 0;
@@ -448,6 +463,7 @@ static const struct attribute_group touch_mode_group = {
 const struct attribute_group *touch_attr_groups[] = {
 	&oneshot_sensor_group,
 	&touch_mode_group,
+	&xiaomi_touch_thp_group,
 	NULL,
 };
 
@@ -456,6 +472,16 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 {
 	struct touch_mode_request request;
 	int retval = 0;
+
+	/*
+	 * The THP daemon speaks the legacy ABI: _IO('T', nr) commands carrying
+	 * an int array. They have no size, unlike TOUCH_MODE_SET/GET.
+	 */
+	if (_IOC_TYPE(cmd) == 'T' && _IOC_SIZE(cmd) == 0)
+		return xiaomi_touch_thp_legacy_ioctl(cmd, arg);
+
+	if (_IOC_TYPE(cmd) != 'T' || _IOC_SIZE(cmd) != sizeof(request))
+		return -ENOTTY;
 
 	if (copy_from_user(&request, (int __user *)arg, sizeof(request)))
 		return -EFAULT;
@@ -473,7 +499,7 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 			retval = -EINVAL;
 		else
 			retval = copy_to_user((int __user *)arg, &request,
-					      sizeof(request));
+					      sizeof(request)) ? -EFAULT : 0;
 		break;
 	default:
 		retval = -EINVAL;
@@ -482,9 +508,17 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 	return retval;
 }
 
+static int xiaomi_touch_dev_release(struct inode *inode, struct file *file)
+{
+	xiaomi_touch_thp_release(file);
+	return 0;
+}
+
 static const struct file_operations xiaomitouch_dev_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = xiaomi_touch_dev_ioctl,
+	.mmap = xiaomi_touch_thp_mmap,
+	.release = xiaomi_touch_dev_release,
 };
 
 static void
@@ -552,7 +586,7 @@ static bool touch_register_panel_event_notifier(
 	struct device_node *node;
 	struct drm_panel *panel;
 
-	if (*cookie)
+	if (!IS_ERR_OR_NULL(*cookie))
 		return true;
 	count = of_count_phandle_with_args(np, property_name, NULL);
 	if (count <= 0)
@@ -569,8 +603,12 @@ static bool touch_register_panel_event_notifier(
 
 	*cookie = panel_event_notifier_register(
 		tag, client, panel, touch_panel_event_callback, NULL);
+	if (IS_ERR(*cookie)) {
+		*cookie = NULL; /* retry on the next attempt */
+		return false;
+	}
 
-	return !IS_ERR(*cookie);
+	return true;
 }
 
 static void *panel_cookie_primary, *panel_cookie_secondary;
@@ -612,7 +650,8 @@ static int __init xiaomi_touch_init(void)
 
 	oneshot_sensor_enable_wq =
 		create_singlethread_workqueue("oneshot_sensor_enable_wq");
-	if (IS_ERR(oneshot_sensor_enable_wq)) {
+	if (!oneshot_sensor_enable_wq) {
+		ret = -ENOMEM;
 		pr_err("failed to create workqueue for oneshot sensor enabling\n");
 		goto create_oneshot_workqueue_err;
 	}
@@ -628,6 +667,7 @@ static int __init xiaomi_touch_init(void)
 	touch_class = class_create(THIS_MODULE, "touch");
 	if (IS_ERR(touch_class)) {
 		pr_err("failed to create class\n");
+		ret = PTR_ERR(touch_class);
 		goto class_create_err;
 	}
 
@@ -636,12 +676,20 @@ static int __init xiaomi_touch_init(void)
 					  touch_attr_groups, "touch_dev");
 	if (IS_ERR(touch_dev)) {
 		pr_err("failed to create device with sysfs group\n");
+		ret = PTR_ERR(touch_dev);
 		goto device_create_err;
+	}
+
+	ret = xiaomi_touch_thp_init(touch_dev);
+	if (ret) {
+		pr_err("failed to init THP interface, err: %d\n", ret);
+		goto thp_init_err;
 	}
 
 	register_panel_wq =
 		create_singlethread_workqueue("touch_register_panel_wq");
-	if (IS_ERR(register_panel_wq)) {
+	if (!register_panel_wq) {
+		ret = -ENOMEM;
 		pr_err("failed to create workqueue for panel work\n");
 		goto create_workqueue_err;
 	}
@@ -651,6 +699,8 @@ static int __init xiaomi_touch_init(void)
 	return ret;
 
 create_workqueue_err:
+	xiaomi_touch_thp_exit();
+thp_init_err:
 	device_unregister(touch_dev);
 device_create_err:
 	class_destroy(touch_class);
@@ -666,11 +716,13 @@ static void __exit xiaomi_touch_exit(void)
 {
 	cancel_delayed_work_sync(&register_panel_work);
 	destroy_workqueue(register_panel_wq);
-	if (!IS_ERR(panel_cookie_primary))
+	if (!IS_ERR_OR_NULL(panel_cookie_primary))
 		panel_event_notifier_unregister(panel_cookie_primary);
-	if (!IS_ERR(panel_cookie_secondary))
+	if (!IS_ERR_OR_NULL(panel_cookie_secondary))
 		panel_event_notifier_unregister(panel_cookie_secondary);
+	/* Nodes first, so no sysfs reader can queue THP work during its teardown. */
 	device_unregister(touch_dev);
+	xiaomi_touch_thp_exit();
 	class_destroy(touch_class);
 	misc_deregister(&misc_dev);
 	cancel_delayed_work_sync(&oneshot_sensor_enable_work);

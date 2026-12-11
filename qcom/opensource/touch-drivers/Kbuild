@@ -299,7 +299,8 @@ ifeq ($(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE), y)
 	LINUX_INC += -include $(TOUCH_ROOT)/xiaomi/xiaomi_touch.h
 
 	xiaomi_touch-y := \
-		./xiaomi/xiaomi_touch.o
+		./xiaomi/xiaomi_touch.o \
+		./xiaomi/xiaomi_touch_thp.o
 
 	obj-$(CONFIG_MSM_TOUCH) += xiaomi_touch.o
 endif
