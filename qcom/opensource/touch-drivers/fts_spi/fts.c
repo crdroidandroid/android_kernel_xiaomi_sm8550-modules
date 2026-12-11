@@ -8406,8 +8406,10 @@ static int fts_probe(struct spi_device *client)
 #endif
 	info->probe_ok = true;
 	/* A daemon may have attached before probe_ok was set. */
-	if (info->thp_supported)
+	if (info->thp_supported) {
+		xiaomi_touch_set_suspend_state(!info->resume_bit);
 		queue_work(info->event_wq, &info->thp_sync_work);
+	}
 
 	logError(1, "%s Probe Finished! \n", tag);
 	return OK;
