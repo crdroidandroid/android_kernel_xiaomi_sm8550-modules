@@ -486,6 +486,8 @@ struct fts_ts_info {
 	/* Grip zones last written to the IC, in the daemon's mode 15 layout. */
 	int thp_grip[GRIP_RECT_NUM * GRIP_PARAMETER_NUM];
 	int thp_grip_len;
+	int grip_edge_pct; /* edge zone width, percent of the DT default */
+	int grip_corner_pct; /* corner zone size, percent of the DT default */
 	ktime_t thp_irq_time; /* CLOCK_REALTIME of the last interrupt */
 	u64 thp_frame_cnt;
 	int thp_rate; /* report rate requested by the daemon (Hz), 0 if none */

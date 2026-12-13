@@ -170,6 +170,7 @@ static bool fts_thp_read_frame(struct fts_ts_info *info);
 static void fts_thp_ic_reset(struct fts_ts_info *info);
 static int __fts_enable_thp_onoff(int enable);
 static void fts_thp_send_grip(struct fts_ts_info *info);
+static int fts_thp_edge_filter_level(struct fts_ts_info *info);
 static int fts_up_interrups_mode(struct fts_ts_info *info, int enable);
 static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation);
 
@@ -5482,18 +5483,72 @@ static int fts_mode_handler(struct fts_ts_info *info, int force)
 }
 
 #ifdef FTS_XIAOMI_TOUCHFEATURE
-static void fts_set_grip_rect(int *buf)
+static int fts_grip_panel_width(struct fts_hw_platform_data *bdata)
+{
+	return bdata->support_super_resolution ? bdata->x_max / 10 :
+						 bdata->x_max;
+}
+
+static int fts_grip_panel_height(struct fts_hw_platform_data *bdata)
+{
+	return bdata->support_super_resolution ? bdata->y_max / 10 :
+						 bdata->y_max;
+}
+
+/* Scale [*lo, *hi] by pct% away from the panel border it touches. */
+static void fts_grip_scale_span(int *lo, int *hi, int max, int pct)
+{
+	if (*lo <= 0)
+		*hi = clamp(*hi * pct / 100, 0, max);
+	else if (*hi >= max)
+		*lo = clamp(max - (max - *lo) * pct / 100, 0, max);
+}
+
+/*
+ * Resize a DT grip zone (type, pos, x0, y0, x1, y1, ...) by the user's edge
+ * or corner size. Edges keep their length and only change their width;
+ * corners grow from the panel corner they sit in. Dead zones keep their size.
+ */
+static void fts_grip_scale_rect(const int *in, int *out)
+{
+	struct fts_hw_platform_data *bdata = fts_info->board;
+	int w = fts_grip_panel_width(bdata) - 1;
+	int h = fts_grip_panel_height(bdata) - 1;
+
+	memcpy(out, in, GRIP_PARAMETER_NUM * sizeof(*in));
+	if (!out[2] && !out[3] && !out[4] && !out[5])
+		return;
+
+	switch (out[0]) {
+	case 0: /* corner */
+		fts_grip_scale_span(&out[2], &out[4], w, fts_info->grip_corner_pct);
+		fts_grip_scale_span(&out[3], &out[5], h, fts_info->grip_corner_pct);
+		break;
+	case 1: /* edge: scale across the strip */
+		if (out[4] - out[2] <= out[5] - out[3])
+			fts_grip_scale_span(&out[2], &out[4], w,
+					    fts_info->grip_edge_pct);
+		else
+			fts_grip_scale_span(&out[3], &out[5], h,
+					    fts_info->grip_edge_pct);
+		break;
+	}
+}
+
+static void fts_set_grip_rect(int *dt_buf)
 {
 	u8 gesture_cmd[12] = {0xC0, 0x0C};
 	int ret = 0;
+	int buf[GRIP_PARAMETER_NUM];
+	int type, pos, x_start, y_start, x_end, y_end;
 
-	// Extract values from buffer
-	int type = *buf;
-	int pos = *(buf + 1);
-	int x_start = *(buf + 2);
-	int y_start = *(buf + 3);
-	int x_end = *(buf + 4);
-	int y_end = *(buf + 5);
+	fts_grip_scale_rect(dt_buf, buf);
+	type = buf[0];
+	pos = buf[1];
+	x_start = buf[2];
+	y_start = buf[3];
+	x_end = buf[4];
+	y_end = buf[5];
 
 	// Log the extracted data for debugging
 	logError(1, "%s set cmd:0x%x 0x%x grip_type:%d, grip_pos:%d,x_start:%d,y_start:%d,x_end:%d,y_end:%d\n", 
@@ -5639,6 +5694,30 @@ static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation)
     fts_thp_send_grip(fts_info);
 }
 
+/* The zones in effect, for visualising them; see xiaomi_touch_interface. */
+static ssize_t fts_grip_zones(void *private, char *buf)
+{
+	struct fts_ts_info *info = private;
+	int len = READ_ONCE(info->thp_grip_len);
+	ssize_t n;
+	int i;
+
+	n = sysfs_emit(buf, "%d %d\n", fts_grip_panel_width(info->board),
+		       fts_grip_panel_height(info->board));
+	if (!info->grip_rejection_enabled)
+		return n;
+
+	for (i = 0; i + GRIP_PARAMETER_NUM <= len; i += GRIP_PARAMETER_NUM) {
+		const int *z = &info->thp_grip[i];
+
+		if (z[4] <= z[2] && z[5] <= z[3])
+			continue; /* empty slot */
+		n += sysfs_emit_at(buf, n, "%d %d %d %d %d\n", z[0], z[2],
+				   z[3], z[4], z[5]);
+	}
+	return n;
+}
+
 static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 {
 	struct fts_ts_info *fts_info = private;
@@ -5670,18 +5749,33 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 		}
 		goto exit;
 	case TOUCH_MODE_ORIENTATION:
+		/* Display listeners write this on every display change. */
+		if (fts_info->panel_orientation == value)
+			goto exit;
 		fts_info->panel_orientation = value;
 		if (fts_info->thp_host)
 			xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION, value);
 		fts_update_grip_mode(fts_info, value);
 		goto exit;
     case TOUCH_MODE_GRIP_REJECTION:
+        if (fts_info->grip_rejection_enabled == !!value)
+            goto exit;
         fts_info->grip_rejection_enabled = !!value;
-        if (fts_info->thp_host)
-            xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
-                                  fts_info->grip_rejection_enabled ? 2 : 0);
-        fts_update_grip_mode(fts_info, fts_info->panel_orientation);
-        goto exit;
+        goto update_grip;
+    case TOUCH_MODE_GRIP_EDGE_SIZE:
+    case TOUCH_MODE_GRIP_CORNER_SIZE: {
+        int *pct = mode == TOUCH_MODE_GRIP_EDGE_SIZE ?
+                &fts_info->grip_edge_pct : &fts_info->grip_corner_pct;
+
+        if (value < 0 || value > 300)
+            return -EINVAL;
+        if (*pct == value)
+            goto exit;
+        *pct = value;
+        if (!fts_info->grip_rejection_enabled)
+            goto exit;
+        goto update_grip;
+    }
     default:
         logError(1,
              "handler got mode %d with value %d, not implemented",
@@ -5690,6 +5784,13 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
     }
 
     schedule_work(&fts_info->switch_mode_work);
+    goto exit;
+
+update_grip:
+    if (fts_info->thp_host)
+        xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
+                              fts_thp_edge_filter_level(fts_info));
+    fts_update_grip_mode(fts_info, fts_info->panel_orientation);
 
 exit:
     return 0;
@@ -5715,6 +5816,10 @@ static int fts_get_mode_value(void *private, enum touch_mode mode)
 		return fts_info->panel_orientation;
     case TOUCH_MODE_GRIP_REJECTION:
         return fts_info->grip_rejection_enabled;
+    case TOUCH_MODE_GRIP_EDGE_SIZE:
+        return fts_info->grip_edge_pct;
+    case TOUCH_MODE_GRIP_CORNER_SIZE:
+        return fts_info->grip_corner_pct;
     default:
         logError(1, "handler got mode %d, not implemented", mode);
         return -EINVAL;
@@ -6022,13 +6127,26 @@ static void fts_thp_replay_state(struct fts_ts_info *info)
 	xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION,
 			      info->panel_orientation);
 	xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
-			      info->grip_rejection_enabled ? 2 : 0);
+			      fts_thp_edge_filter_level(info));
 	fts_thp_send_grip(info);
 #ifdef CONFIG_FTS_POWERSUPPLY_CB
 	if (info->charging_status >= 0)
 		xiaomi_touch_thp_send(XIAOMI_THP_HAL_CHARGING_STATUS,
 				      info->charging_status);
 #endif
+}
+
+/*
+ * The daemon's own edge filter in game mode has three presets (corners of
+ * 150, 280 and 400 pixels); pick the one closest to the user's corner size.
+ */
+static int fts_thp_edge_filter_level(struct fts_ts_info *info)
+{
+	if (!info->grip_rejection_enabled)
+		return 0;
+	if (info->grip_corner_pct <= 70)
+		return 1;
+	return info->grip_corner_pct <= 130 ? 2 : 3;
 }
 
 /*
@@ -8234,6 +8352,8 @@ static int fts_probe(struct spi_device *client)
 	info->cover_enabled = 0;
 	info->grip_enabled = 0;
 	info->grip_rejection_enabled = true;
+	info->grip_edge_pct = 100;
+	info->grip_corner_pct = 100;
 	info->grip_pixel_def = 30;
 	info->grip_pixel = info->grip_pixel_def;
 
@@ -8416,6 +8536,9 @@ static int fts_probe(struct spi_device *client)
 
 	info->xiaomi_touch.set_mode_value = fts_set_cur_value;
 	info->xiaomi_touch.get_mode_value = fts_get_mode_value;
+#ifdef FTS_XIAOMI_TOUCHFEATURE
+	info->xiaomi_touch.grip_zones = fts_grip_zones;
+#endif
 	info->xiaomi_touch.thp = info->thp_supported ? &fts_thp_ops : NULL;
 	info->xiaomi_touch.private = info;
 	error = register_xiaomi_touch_client(TOUCH_ID_PRIMARY,
@@ -8432,6 +8555,10 @@ static int fts_probe(struct spi_device *client)
 #ifndef FW_UPDATE_ON_PROBE
 	queue_delayed_work(info->fwu_workqueue, &info->fwu_work,
 			   msecs_to_jiffies(EXP_FN_WORK_DELAY_MS));
+#endif
+#ifdef FTS_XIAOMI_TOUCHFEATURE
+	/* Writes of unchanged values are skipped, so apply the defaults now. */
+	fts_update_grip_mode(info, info->panel_orientation);
 #endif
 	info->probe_ok = true;
 	/* A daemon may have attached before probe_ok was set. */
