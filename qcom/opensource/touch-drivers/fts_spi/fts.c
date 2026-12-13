@@ -169,6 +169,7 @@ static int fts_mode_handler(struct fts_ts_info *info, int force);
 static bool fts_thp_read_frame(struct fts_ts_info *info);
 static void fts_thp_ic_reset(struct fts_ts_info *info);
 static int __fts_enable_thp_onoff(int enable);
+static void fts_thp_send_grip(struct fts_ts_info *info);
 static int fts_up_interrups_mode(struct fts_ts_info *info, int enable);
 static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation);
 
@@ -5510,6 +5511,14 @@ static void fts_set_grip_rect(int *buf)
 	gesture_cmd[10] = (y_end & 0xff);
 	gesture_cmd[11] = ((y_end >> 8) & 0xff);
 
+	/* Keep a copy for the THP daemon, which filters in host mode. */
+	if (fts_info->thp_grip_len + GRIP_PARAMETER_NUM <=
+	    ARRAY_SIZE(fts_info->thp_grip)) {
+		memcpy(&fts_info->thp_grip[fts_info->thp_grip_len], buf,
+		       GRIP_PARAMETER_NUM * sizeof(*buf));
+		fts_info->thp_grip_len += GRIP_PARAMETER_NUM;
+	}
+
 	// Write the command to the DMA buffer
 	ret = fts_write_dma_safe(gesture_cmd, sizeof(gesture_cmd));
 	if (ret < OK)
@@ -5617,6 +5626,7 @@ static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation)
 {
     struct fts_hw_platform_data *bdata = fts_info->board;
 
+    fts_info->thp_grip_len = 0;
     if (fts_info->grip_rejection_enabled) {
         logError(1, "%s Applying grip rejection filters\n", tag);
         fts_deadzone_rejection(bdata, orientation);
@@ -5626,6 +5636,7 @@ static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation)
         logError(1, "%s Clearing grip rejection filters\n", tag);
         fts_clear_grip_rejection();
     }
+    fts_thp_send_grip(fts_info);
 }
 
 static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
@@ -5651,22 +5662,25 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 			/* The daemon owns the IC rate: high rate is its game mode. */
 			fts_info->reprot_rate = !!value;
 			xiaomi_touch_thp_send(XIAOMI_THP_MODE_GAME, !!value);
+			/* Zones sent during game mode were ignored. */
+			if (!value)
+				fts_thp_send_grip(fts_info);
 		} else {
 			fts_set_report_rate(fts_info, value);
 		}
 		goto exit;
 	case TOUCH_MODE_ORIENTATION:
 		fts_info->panel_orientation = value;
-		fts_update_grip_mode(fts_info, value);
 		if (fts_info->thp_host)
 			xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION, value);
+		fts_update_grip_mode(fts_info, value);
 		goto exit;
     case TOUCH_MODE_GRIP_REJECTION:
         fts_info->grip_rejection_enabled = !!value;
-        fts_update_grip_mode(fts_info, fts_info->panel_orientation);
         if (fts_info->thp_host)
             xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
                                   fts_info->grip_rejection_enabled ? 2 : 0);
+        fts_update_grip_mode(fts_info, fts_info->panel_orientation);
         goto exit;
     default:
         logError(1,
@@ -6009,11 +6023,26 @@ static void fts_thp_replay_state(struct fts_ts_info *info)
 			      info->panel_orientation);
 	xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
 			      info->grip_rejection_enabled ? 2 : 0);
+	fts_thp_send_grip(info);
 #ifdef CONFIG_FTS_POWERSUPPLY_CB
 	if (info->charging_status >= 0)
 		xiaomi_touch_thp_send(XIAOMI_THP_HAL_CHARGING_STATUS,
 				      info->charging_status);
 #endif
+}
+
+/*
+ * Hand the grip zones to the daemon (mode 15: 8 ints per zone, the same
+ * layout as the DT filter arrays). It ignores them in game mode, where its
+ * edge filter applies instead; no zones clear them.
+ */
+static void fts_thp_send_grip(struct fts_ts_info *info)
+{
+	if (!info->thp_host)
+		return;
+	xiaomi_touch_thp_send_long(XIAOMI_THP_MODE_GRIP, info->thp_grip,
+				   info->grip_rejection_enabled ?
+					   info->thp_grip_len : 0);
 }
 
 /* Put the IC back into on-chip coordinate reporting, like a resume does. */

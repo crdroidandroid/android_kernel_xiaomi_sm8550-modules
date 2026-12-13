@@ -483,6 +483,9 @@ struct fts_ts_info {
 	struct work_struct thp_sync_work; /* applies thp_host to the IC */
 	bool thp_ic_dirty; /* the IC was reset, its mode must be re-applied */
 	int thp_sync_retries;
+	/* Grip zones last written to the IC, in the daemon's mode 15 layout. */
+	int thp_grip[GRIP_RECT_NUM * GRIP_PARAMETER_NUM];
+	int thp_grip_len;
 	ktime_t thp_irq_time; /* CLOCK_REALTIME of the last interrupt */
 	u64 thp_frame_cnt;
 	int thp_rate; /* report rate requested by the daemon (Hz), 0 if none */
