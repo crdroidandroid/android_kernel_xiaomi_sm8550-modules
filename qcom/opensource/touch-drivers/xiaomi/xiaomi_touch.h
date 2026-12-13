@@ -86,6 +86,19 @@ struct xiaomi_touch_interface {
 	 */
 	int (*get_mode_value)(void *private, enum touch_mode mode);
 
+	/**
+	 * grip_zones: - Optional. Lists the grip rejection zones in effect.
+	 * @private: Pointer to private data for the touch driver.
+	 * @buf: PAGE_SIZE sysfs buffer.
+	 *
+	 * One line with the panel size ("<width> <height>"), then one line
+	 * per zone: "<type> <x0> <y0> <x1> <y1>", in panel pixels of the
+	 * natural orientation; type 0 is a corner, 1 an edge, 2 a dead zone.
+	 *
+	 * Return: Number of bytes written, or a negative error code.
+	 */
+	ssize_t (*grip_zones)(void *private, char *buf);
+
 	/*
 	 * Optional THP support, see struct xiaomi_touch_thp_ops. Only honoured
 	 * for TOUCH_ID_PRIMARY; leave NULL if the driver has no THP support.

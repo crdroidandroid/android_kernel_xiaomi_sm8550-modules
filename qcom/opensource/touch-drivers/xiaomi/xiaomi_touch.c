@@ -390,9 +390,7 @@ static int touch_mode_set(enum touch_mode mode, int value)
 	if (!interface || !interface->set_mode_value)
 		return -EFAULT;
 
-	interface->set_mode_value(interface->private, mode, value);
-
-	return 0;
+	return interface->set_mode_value(interface->private, mode, value);
 }
 
 static ssize_t touch_mode_show(struct device *dev,
@@ -446,12 +444,29 @@ TOUCH_MODE_ATTR_RW(bump_sample_rate, TOUCH_MODE_REPORT_RATE);
 TOUCH_MODE_ATTR_RW(fod_finger_state, TOUCH_MODE_FOD_FINGER_STATE);
 TOUCH_MODE_ATTR_RW(panel_orientation, TOUCH_MODE_ORIENTATION);
 TOUCH_MODE_ATTR_RW(grip_rejection, TOUCH_MODE_GRIP_REJECTION);
+TOUCH_MODE_ATTR_RW(grip_edge_size, TOUCH_MODE_GRIP_EDGE_SIZE);
+TOUCH_MODE_ATTR_RW(grip_corner_size, TOUCH_MODE_GRIP_CORNER_SIZE);
+
+static ssize_t grip_zones_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct xiaomi_touch_interface *interface = interfaces[active_touch_id];
+
+	if (!interface || !interface->grip_zones)
+		return -EOPNOTSUPP;
+
+	return interface->grip_zones(interface->private, buf);
+}
+static DEVICE_ATTR_RO(grip_zones);
 
 static struct attribute *touch_mode_attrs[] = {
 	&touch_mode_attr_bump_sample_rate.dev_attr.attr,
 	&touch_mode_attr_fod_finger_state.dev_attr.attr,
 	&touch_mode_attr_panel_orientation.dev_attr.attr,
-    &touch_mode_attr_grip_rejection.dev_attr.attr,
+	&touch_mode_attr_grip_rejection.dev_attr.attr,
+	&touch_mode_attr_grip_edge_size.dev_attr.attr,
+	&touch_mode_attr_grip_corner_size.dev_attr.attr,
+	&dev_attr_grip_zones.attr,
 	NULL,
 };
 
