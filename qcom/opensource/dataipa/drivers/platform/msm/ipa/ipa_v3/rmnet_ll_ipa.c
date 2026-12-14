@@ -726,6 +726,15 @@ int ipa3_rmnet_ll_xmit(struct sk_buff *skb)
 			rmnet_ll_ipa3_ctx->stats.tx_pkt_dropped++;
 			rmnet_ll_ipa3_ctx->stats.tx_byte_dropped +=
 				skb->len;
+			/*
+			 * No completion follows a rejected packet. Release the
+			 * PM vote here if no earlier packets are outstanding.
+			 */
+			if (atomic_read(
+				&rmnet_ll_ipa3_ctx->stats.outstanding_pkts)
+				== 0)
+				ipa_pm_deferred_deactivate(
+					rmnet_ll_ipa3_ctx->rmnet_ll_pm_hdl);
 			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock,
 				flags);
 			kfree_skb(skb);

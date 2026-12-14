@@ -542,10 +542,13 @@ int ipa3_rmnet_ctl_xmit(struct sk_buff *skb)
 			rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
 			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped +=
 				skb->len;
-			spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock,
-				flags);
 			kfree_skb(skb);
-			return 0;
+			/*
+			 * No completion follows a rejected packet. Release the
+			 * PM vote here if no earlier packets are outstanding.
+			 */
+			ret = 0;
+			goto out;
 		}
 		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 		skb_queue_head(&rmnet_ctl_ipa3_ctx->tx_queue, skb);
