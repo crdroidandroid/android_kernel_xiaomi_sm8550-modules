@@ -742,12 +742,18 @@ int ipa3_rmnet_ll_xmit(struct sk_buff *skb)
 		}
 		spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
 		skb_queue_head(&rmnet_ll_ipa3_ctx->tx_queue, skb);
+		/*
+		 * Hand the queue and the PM vote to the workqueue, like the
+		 * -EINPROGRESS path does. The worker drops the vote when it
+		 * is done.
+		 */
 		queue_delayed_work(rmnet_ll_ipa3_ctx->wq,
 			&rmnet_ll_wakeup_work, 0);
 		free_desc = (RMNET_LL_QUEUE_MAX - (atomic_read(
 		&rmnet_ll_ipa3_ctx->stats.outstanding_pkts)+
 		skb_queue_len(&rmnet_ll_ipa3_ctx->tx_queue)));
-		goto out;
+		spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
+		return (free_desc > 0) ? free_desc : 0;
 	}
 	spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
 	atomic_inc(&rmnet_ll_ipa3_ctx->stats.outstanding_pkts);
@@ -757,7 +763,6 @@ int ipa3_rmnet_ll_xmit(struct sk_buff *skb)
 	rmnet_ll_ipa3_ctx->stats.tx_pkt_sent++;
 	rmnet_ll_ipa3_ctx->stats.tx_byte_sent += len;
 
-out:
 	if (atomic_read(
 		&rmnet_ll_ipa3_ctx->stats.outstanding_pkts)
 		== 0)
