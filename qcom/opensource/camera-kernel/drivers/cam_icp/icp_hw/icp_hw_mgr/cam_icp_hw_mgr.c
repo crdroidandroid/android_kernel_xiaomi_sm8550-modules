@@ -4023,6 +4023,9 @@ static int cam_icp_mgr_destroy_handle(
 	return rc;
 }
 
+static bool cam_icp_mgr_frames_in_fw(struct cam_icp_hw_ctx_data *ctx_data);
+static bool cam_icp_mgr_is_secure_ctx(struct cam_icp_hw_ctx_data *ctx_data);
+
 static int cam_icp_mgr_release_ctx(struct cam_icp_hw_mgr *hw_mgr, int ctx_id)
 {
 	struct cam_icp_ctx_perf_stats *perf_stats;
@@ -4056,6 +4059,10 @@ static int cam_icp_mgr_release_ctx(struct cam_icp_hw_mgr *hw_mgr, int ctx_id)
 	hw_mgr->ctx_data[ctx_id].state = CAM_ICP_CTX_STATE_RELEASE;
 	CAM_DBG(CAM_ICP, "E: ctx_id = %d recovery = %d",
 		ctx_id, atomic_read(&hw_mgr->recovery));
+	if (cam_icp_mgr_is_secure_ctx(&hw_mgr->ctx_data[ctx_id]) &&
+		cam_icp_mgr_frames_in_fw(&hw_mgr->ctx_data[ctx_id]))
+		CAM_WARN(CAM_ICP, "%s: released with frames in flight",
+			hw_mgr->ctx_data[ctx_id].ctx_id_string);
 	cam_icp_mgr_abort_handle(&hw_mgr->ctx_data[ctx_id]);
 	cam_icp_mgr_destroy_handle(&hw_mgr->ctx_data[ctx_id]);
 	cam_icp_mgr_cleanup_ctx(&hw_mgr->ctx_data[ctx_id]);
@@ -5586,6 +5593,8 @@ static int cam_icp_mgr_update_hfi_frame_process(
 		return -EINVAL;
 	}
 	set_bit(index, ctx_data->hfi_frame_process.bitmap);
+	/* A slot flushed while its frame was in FW can keep a stale flag */
+	ctx_data->hfi_frame_process.fw_process_flag[index] = false;
 
 	ctx_data->hfi_frame_process.request_id[index] =
 		packet->header.request_id;
@@ -5926,6 +5935,97 @@ static void cam_icp_mgr_flush_info_dump(
 	}
 }
 
+/*
+ * The ICP firmware can take a store fault at address 0x4 and watchdog-bite
+ * when an Abort reaches a secure IPE handle that still has frames in flight
+ * (seen as "Exception 29 at 0x4" right after a face unlock session is torn
+ * down a few frames into its stream). The bite resets the ICP for every
+ * camera session, not just the secure one.
+ *
+ * For secure contexts, give the frames already sent to the firmware a short,
+ * bounded window to complete before deciding to abort. If they all complete
+ * the handle is idle, nothing is left to abort, and the abort that release
+ * always sends finds an idle handle. If they do not complete, fall back to
+ * the abort as before.
+ */
+#define CAM_ICP_SECURE_FLUSH_DRAIN_MS 100
+
+/* Caller holds ctx_data->ctx_mutex */
+static bool cam_icp_mgr_frames_in_fw(struct cam_icp_hw_ctx_data *ctx_data)
+{
+	struct hfi_frame_process_info *frm_process = &ctx_data->hfi_frame_process;
+	int i;
+
+	if (!frm_process->bitmap)
+		return false;
+
+	for (i = 0; i < CAM_FRAME_CMD_MAX; i++) {
+		if (test_bit(i, frm_process->bitmap) &&
+			frm_process->request_id[i] &&
+			frm_process->fw_process_flag[i])
+			return true;
+	}
+
+	return false;
+}
+
+static bool cam_icp_mgr_secure_ctx_drain(struct cam_icp_hw_ctx_data *ctx_data)
+{
+	unsigned long timeout = jiffies +
+		msecs_to_jiffies(CAM_ICP_SECURE_FLUSH_DRAIN_MS);
+	ktime_t start = ktime_get();
+	bool in_fw;
+
+	while (true) {
+		/* FW is down and recovery will reset it: an abort would only time out */
+		if (atomic_read(&icp_hw_mgr.recovery)) {
+			CAM_WARN(CAM_ICP,
+				"%s: ICP in recovery after %lld us, no abort sent",
+				ctx_data->ctx_id_string,
+				ktime_us_delta(ktime_get(), start));
+			return true;
+		}
+
+		mutex_lock(&ctx_data->ctx_mutex);
+		in_fw = cam_icp_mgr_frames_in_fw(ctx_data);
+		mutex_unlock(&ctx_data->ctx_mutex);
+
+		if (!in_fw) {
+			CAM_INFO(CAM_ICP,
+				"%s: in-flight frames done after %lld us, no abort needed",
+				ctx_data->ctx_id_string,
+				ktime_us_delta(ktime_get(), start));
+			return true;
+		}
+
+		if (time_after(jiffies, timeout))
+			break;
+
+		usleep_range(1000, 2000);
+	}
+
+	CAM_WARN(CAM_ICP,
+		"%s: frames still in flight after %lld us, aborting",
+		ctx_data->ctx_id_string,
+		ktime_us_delta(ktime_get(), start));
+	return false;
+}
+
+static bool cam_icp_mgr_is_secure_ctx(struct cam_icp_hw_ctx_data *ctx_data)
+{
+	return ctx_data->icp_dev_acquire_info &&
+		ctx_data->icp_dev_acquire_info->secure_mode ==
+		CAM_SECURE_MODE_SECURE;
+}
+
+static bool cam_icp_mgr_flush_needs_abort(struct cam_icp_hw_ctx_data *ctx_data)
+{
+	if (!cam_icp_mgr_is_secure_ctx(ctx_data))
+		return true;
+
+	return !cam_icp_mgr_secure_ctx_drain(ctx_data);
+}
+
 static int cam_icp_mgr_enqueue_abort(
 	struct cam_icp_hw_ctx_data *ctx_data,
 	struct cam_hw_flush_args *flush_args)
@@ -6174,7 +6274,8 @@ static int cam_icp_mgr_hw_flush(void *hw_priv, void *hw_flush_args)
 			mutex_unlock(&hw_mgr->hw_mgr_mutex);
 			cam_icp_mgr_flush_info_dump(flush_args,
 				ctx_data->ctx_id);
-			cam_icp_mgr_enqueue_abort(ctx_data, flush_args);
+			if (cam_icp_mgr_flush_needs_abort(ctx_data))
+				cam_icp_mgr_enqueue_abort(ctx_data, flush_args);
 		} else {
 			mutex_unlock(&hw_mgr->hw_mgr_mutex);
 		}
@@ -6186,7 +6287,8 @@ static int cam_icp_mgr_hw_flush(void *hw_priv, void *hw_flush_args)
 		mutex_lock(&hw_mgr->hw_mgr_mutex);
 		if (flush_args->num_req_active) {
 			mutex_unlock(&hw_mgr->hw_mgr_mutex);
-			cam_icp_mgr_enqueue_abort(ctx_data, flush_args);
+			if (cam_icp_mgr_flush_needs_abort(ctx_data))
+				cam_icp_mgr_enqueue_abort(ctx_data, flush_args);
 		} else {
 			mutex_unlock(&hw_mgr->hw_mgr_mutex);
 		}
