@@ -552,8 +552,16 @@ int ipa3_rmnet_ctl_xmit(struct sk_buff *skb)
 		}
 		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 		skb_queue_head(&rmnet_ctl_ipa3_ctx->tx_queue, skb);
-		ret = 0;
-		goto out;
+		/*
+		 * Later packets only queue up behind this one, so nothing
+		 * else would retry it. Hand the queue and the PM vote to the
+		 * workqueue, like the -EINPROGRESS path does. The worker
+		 * drops the vote when it is done.
+		 */
+		queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
+			&rmnet_ctl_wakeup_work, 0);
+		spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
+		return 0;
 	}
 
 	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
