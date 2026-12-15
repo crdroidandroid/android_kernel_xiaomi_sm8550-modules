@@ -479,7 +479,7 @@ struct fts_ts_info {
 	int panel_orientation; /* display rotation (orientation is the touch ellipse's) */
 	bool thp_supported; /* THP configured (DT or thp= module parameter) */
 	bool thp_host; /* the THP daemon is attached and owns the input device */
-	struct mutex thp_mutex; /* serialises IC mode switches */
+	struct mutex thp_mutex; /* serialises IC mode switches and grip state */
 	struct work_struct thp_sync_work; /* applies thp_host to the IC */
 	bool thp_ic_dirty; /* the IC was reset, its mode must be re-applied */
 	int thp_sync_retries;

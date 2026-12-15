@@ -5543,6 +5543,23 @@ static void fts_set_grip_rect(int *dt_buf)
 	int type, pos, x_start, y_start, x_end, y_end;
 
 	fts_grip_scale_rect(dt_buf, buf);
+
+	/* Keep a copy for the THP daemon, which filters in host mode. */
+	if (fts_info->thp_grip_len + GRIP_PARAMETER_NUM <=
+	    ARRAY_SIZE(fts_info->thp_grip)) {
+		memcpy(&fts_info->thp_grip[fts_info->thp_grip_len], buf,
+		       GRIP_PARAMETER_NUM * sizeof(*buf));
+		fts_info->thp_grip_len += GRIP_PARAMETER_NUM;
+	}
+
+	/*
+	 * Skip IC SPI writes while suspended (resume re-applies them) or in
+	 * THP host mode (the daemon filters touches; fallback restores them).
+	 */
+	if (!fts_info->resume_bit || fts_info->sensor_sleep ||
+	    fts_info->enable_touch_raw)
+		return;
+
 	type = buf[0];
 	pos = buf[1];
 	x_start = buf[2];
@@ -5565,14 +5582,6 @@ static void fts_set_grip_rect(int *dt_buf)
 	gesture_cmd[9] = ((x_end >> 8) & 0xff);
 	gesture_cmd[10] = (y_end & 0xff);
 	gesture_cmd[11] = ((y_end >> 8) & 0xff);
-
-	/* Keep a copy for the THP daemon, which filters in host mode. */
-	if (fts_info->thp_grip_len + GRIP_PARAMETER_NUM <=
-	    ARRAY_SIZE(fts_info->thp_grip)) {
-		memcpy(&fts_info->thp_grip[fts_info->thp_grip_len], buf,
-		       GRIP_PARAMETER_NUM * sizeof(*buf));
-		fts_info->thp_grip_len += GRIP_PARAMETER_NUM;
-	}
 
 	// Write the command to the DMA buffer
 	ret = fts_write_dma_safe(gesture_cmd, sizeof(gesture_cmd));
@@ -5681,6 +5690,8 @@ static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation)
 {
     struct fts_hw_platform_data *bdata = fts_info->board;
 
+    lockdep_assert_held(&fts_info->thp_mutex);
+
     fts_info->thp_grip_len = 0;
     if (fts_info->grip_rejection_enabled) {
         logError(1, "%s Applying grip rejection filters\n", tag);
@@ -5698,16 +5709,20 @@ static void fts_update_grip_mode(struct fts_ts_info *fts_info, int orientation)
 static ssize_t fts_grip_zones(void *private, char *buf)
 {
 	struct fts_ts_info *info = private;
-	int len = READ_ONCE(info->thp_grip_len);
 	ssize_t n;
 	int i;
 
 	n = sysfs_emit(buf, "%d %d\n", fts_grip_panel_width(info->board),
 		       fts_grip_panel_height(info->board));
-	if (!info->grip_rejection_enabled)
-		return n;
 
-	for (i = 0; i + GRIP_PARAMETER_NUM <= len; i += GRIP_PARAMETER_NUM) {
+	mutex_lock(&info->thp_mutex);
+	if (!info->grip_rejection_enabled) {
+		mutex_unlock(&info->thp_mutex);
+		return n;
+	}
+
+	for (i = 0; i + GRIP_PARAMETER_NUM <= info->thp_grip_len;
+	     i += GRIP_PARAMETER_NUM) {
 		const int *z = &info->thp_grip[i];
 
 		if (z[4] <= z[2] && z[5] <= z[3])
@@ -5715,6 +5730,7 @@ static ssize_t fts_grip_zones(void *private, char *buf)
 		n += sysfs_emit_at(buf, n, "%d %d %d %d %d\n", z[0], z[2],
 				   z[3], z[4], z[5]);
 	}
+	mutex_unlock(&info->thp_mutex);
 	return n;
 }
 
@@ -5737,6 +5753,7 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 		fts_info->nonui_status = value;
 		break;
 	case TOUCH_MODE_REPORT_RATE:
+		mutex_lock(&fts_info->thp_mutex);
 		if (fts_info->thp_host) {
 			/* The daemon owns the IC rate: high rate is its game mode. */
 			fts_info->reprot_rate = !!value;
@@ -5747,21 +5764,28 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 		} else {
 			fts_set_report_rate(fts_info, value);
 		}
-		goto exit;
+		mutex_unlock(&fts_info->thp_mutex);
+		return 0;
 	case TOUCH_MODE_ORIENTATION:
+		mutex_lock(&fts_info->thp_mutex);
 		/* Display listeners write this on every display change. */
-		if (fts_info->panel_orientation == value)
-			goto exit;
-		fts_info->panel_orientation = value;
-		if (fts_info->thp_host)
-			xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION, value);
-		fts_update_grip_mode(fts_info, value);
-		goto exit;
+		if (fts_info->panel_orientation != value) {
+			fts_info->panel_orientation = value;
+			if (fts_info->thp_host)
+				xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION,
+						      value);
+			fts_update_grip_mode(fts_info, value);
+		}
+		mutex_unlock(&fts_info->thp_mutex);
+		return 0;
     case TOUCH_MODE_GRIP_REJECTION:
-        if (fts_info->grip_rejection_enabled == !!value)
-            goto exit;
-        fts_info->grip_rejection_enabled = !!value;
-        goto update_grip;
+        mutex_lock(&fts_info->thp_mutex);
+        if (fts_info->grip_rejection_enabled != !!value) {
+            fts_info->grip_rejection_enabled = !!value;
+            goto update_grip;
+        }
+        mutex_unlock(&fts_info->thp_mutex);
+        return 0;
     case TOUCH_MODE_GRIP_EDGE_SIZE:
     case TOUCH_MODE_GRIP_CORNER_SIZE: {
         int *pct = mode == TOUCH_MODE_GRIP_EDGE_SIZE ?
@@ -5769,12 +5793,14 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 
         if (value < 0 || value > 300)
             return -EINVAL;
-        if (*pct == value)
-            goto exit;
-        *pct = value;
-        if (!fts_info->grip_rejection_enabled)
-            goto exit;
-        goto update_grip;
+        mutex_lock(&fts_info->thp_mutex);
+        if (*pct != value) {
+            *pct = value;
+            if (fts_info->grip_rejection_enabled)
+                goto update_grip;
+        }
+        mutex_unlock(&fts_info->thp_mutex);
+        return 0;
     }
     default:
         logError(1,
@@ -5784,15 +5810,14 @@ static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
     }
 
     schedule_work(&fts_info->switch_mode_work);
-    goto exit;
+    return 0;
 
 update_grip:
     if (fts_info->thp_host)
         xiaomi_touch_thp_send(XIAOMI_THP_MODE_EDGE_FILTER,
                               fts_thp_edge_filter_level(fts_info));
     fts_update_grip_mode(fts_info, fts_info->panel_orientation);
-
-exit:
+    mutex_unlock(&fts_info->thp_mutex);
     return 0;
 }
 
@@ -6123,6 +6148,7 @@ static void fts_thp_apply_host_state(struct fts_ts_info *info)
 /* Tell the daemon about state it cannot read itself. */
 static void fts_thp_replay_state(struct fts_ts_info *info)
 {
+	mutex_lock(&info->thp_mutex);
 	xiaomi_touch_thp_send(XIAOMI_THP_MODE_GAME, info->reprot_rate > 0);
 	xiaomi_touch_thp_send(XIAOMI_THP_MODE_ORIENTATION,
 			      info->panel_orientation);
@@ -6134,6 +6160,7 @@ static void fts_thp_replay_state(struct fts_ts_info *info)
 		xiaomi_touch_thp_send(XIAOMI_THP_HAL_CHARGING_STATUS,
 				      info->charging_status);
 #endif
+	mutex_unlock(&info->thp_mutex);
 }
 
 /*
@@ -6156,6 +6183,8 @@ static int fts_thp_edge_filter_level(struct fts_ts_info *info)
  */
 static void fts_thp_send_grip(struct fts_ts_info *info)
 {
+	lockdep_assert_held(&info->thp_mutex);
+
 	if (!info->thp_host)
 		return;
 	xiaomi_touch_thp_send_long(XIAOMI_THP_MODE_GRIP, info->thp_grip,
@@ -8558,7 +8587,9 @@ static int fts_probe(struct spi_device *client)
 #endif
 #ifdef FTS_XIAOMI_TOUCHFEATURE
 	/* Writes of unchanged values are skipped, so apply the defaults now. */
+	mutex_lock(&info->thp_mutex);
 	fts_update_grip_mode(info, info->panel_orientation);
+	mutex_unlock(&info->thp_mutex);
 #endif
 	info->probe_ok = true;
 	/* A daemon may have attached before probe_ok was set. */
