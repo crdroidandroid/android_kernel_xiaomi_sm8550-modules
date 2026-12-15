@@ -6824,6 +6824,7 @@ static void ipa3_start_tag_process(struct work_struct *work)
 	if (res)
 		IPAERR("ipa3_tag_aggr_force_close failed %d\n", res);
 	IPA_ACTIVE_CLIENTS_DEC_SPECIAL("TAG_PROCESS");
+	ipa3_dec_release_wakelock();
 
 	IPADBG("TAG process done\n");
 }
@@ -7059,9 +7060,13 @@ static void __ipa3_dec_client_disable_clks(void)
 		ipa3_ctx->tag_process_before_gating = false;
 		/*
 		 * When TAG process ends, active clients will be
-		 * decreased
+		 * decreased. Hold IPA_WS across the async work handoff so
+		 * SystemSuspend does not race into suspend before the TAG
+		 * loopback packet arrives on IPA_CLIENT_APPS_LAN_CONS.
 		 */
-		queue_work(ipa3_ctx->power_mgmt_wq, &ipa3_tag_work);
+		ipa3_inc_acquire_wakelock();
+		if (!queue_work(ipa3_ctx->power_mgmt_wq, &ipa3_tag_work))
+			ipa3_dec_release_wakelock();
 		goto unlock_mutex;
 	}
 
