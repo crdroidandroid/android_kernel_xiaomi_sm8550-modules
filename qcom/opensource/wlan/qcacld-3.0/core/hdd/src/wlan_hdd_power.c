@@ -219,7 +219,7 @@ hdd_send_igmp_offload_params(struct hdd_adapter *adapter,
 	QDF_STATUS status;
 
 	if (!in_dev) {
-		hdd_err("in_dev is NULL");
+		hdd_debug("in_dev is NULL");
 		return QDF_STATUS_E_FAILURE;
 	}
 
@@ -562,7 +562,7 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 
 	in6_dev = __in6_dev_get(adapter->dev);
 	if (!in6_dev) {
-		hdd_err("IPv6 dev does not exist. Failed to request NSOffload");
+		hdd_debug("IPv6 dev does not exist. Failed to request NSOffload");
 		goto out;
 	}
 
