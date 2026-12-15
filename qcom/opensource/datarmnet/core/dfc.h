@@ -378,26 +378,6 @@ TRACE_EVENT(dfc_set_powersave_mode,
 		__entry->enable ? "enable" : "disable")
 );
 
-TRACE_EVENT(dfc_pm_event,
-
-	TP_PROTO(int event, bool rmnet_work_quit),
-
-	TP_ARGS(event, rmnet_work_quit),
-
-	TP_STRUCT__entry(
-		__field(int, event)
-		__field(int, rmnet_work_quit)
-	),
-
-	TP_fast_assign(
-		__entry->event = event;
-		__entry->rmnet_work_quit = rmnet_work_quit;
-	),
-
-	TP_printk("Got PM event from notifier %d  rwq %d",
-		  __entry->event, __entry->rmnet_work_quit)
-);
-
 #endif /* _TRACE_DFC_H */
 
 /* This part must be outside protection */
