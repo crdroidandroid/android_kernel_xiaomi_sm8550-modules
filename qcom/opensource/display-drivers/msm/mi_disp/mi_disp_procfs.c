@@ -69,6 +69,9 @@ static ssize_t mi_disp_procfs_tx_cmd_set_write(struct file *filp,
 		return -EINVAL;
 	}
 
+	if (!count)
+		return -EINVAL;
+
 	input = kmalloc(count, GFP_KERNEL);
 	if (!input) {
 		return -ENOMEM;
@@ -149,6 +152,9 @@ static ssize_t mi_disp_procfs_mipi_rw_write(struct file *filp,
 		return -EINVAL;
 	}
 
+	if (!count)
+		return -EINVAL;
+
 	input = kmalloc(count, GFP_KERNEL);
 	if (!input) {
 		return -ENOMEM;
@@ -221,6 +227,9 @@ static ssize_t mi_disp_procfs_dsi_phy_rw_write(struct file *filp,
 		return -EINVAL;
 	}
 
+	if (!count || count > sizeof(cmd_buffer))
+		return -EINVAL;
+
 	if (copy_from_user(&cmd_buffer, buf, count)) {
 		DISP_ERROR("copy from user failed\n");
 		ret = -EFAULT;
@@ -284,6 +293,9 @@ static ssize_t mi_disp_procfs_dsi_porch_rw_write(struct file *filp,
 		return -EINVAL;
 	}
 
+	if (!count || count > sizeof(cmd_buffer))
+		return -EINVAL;
+
 	if (copy_from_user(&cmd_buffer, buf, count)) {
 		DISP_ERROR("copy from user failed\n");
 		ret = -EFAULT;
@@ -345,6 +357,9 @@ static ssize_t mi_disp_procfs_pps_rw_write(struct file *filp,
 			get_disp_intf_type_name(dd_ptr->intf_type));
 		return -EINVAL;
 	}
+
+	if (!count || count > sizeof(cmd_buffer))
+		return -EINVAL;
 
 	if (copy_from_user(&cmd_buffer, buf, count)) {
 		DISP_ERROR("copy from user failed\n");
