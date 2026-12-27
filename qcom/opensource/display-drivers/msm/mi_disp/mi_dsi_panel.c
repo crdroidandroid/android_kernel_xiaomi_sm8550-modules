@@ -1417,10 +1417,10 @@ ssize_t mi_dsi_panel_show_dsi_cmd_set_type(struct dsi_panel *panel,
 		return -EINVAL;
 	}
 
-	count = snprintf(buf, size, "%s: dsi cmd_set name\n", "id");
+	count = scnprintf(buf, size, "%s: dsi cmd_set name\n", "id");
 
 	for (type = DSI_CMD_SET_PRE_ON; type < DSI_CMD_SET_MAX; type++) {
-		count += snprintf(buf + count, size - count, "%02d: %s\n",
+		count += scnprintf(buf + count, size - count, "%02d: %s\n",
 				     type, cmd_set_prop_map[type]);
 	}
 
