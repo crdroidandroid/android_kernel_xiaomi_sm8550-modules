@@ -4284,12 +4284,93 @@ end:
 	memcpy(&pstate->ubwc_stats_roi, &roi, sizeof(struct sde_drm_ubwc_stats_roi));
 }
 
+union sde_plane_user_cfg {
+	struct sde_rect excl_rect;
+	struct {
+		struct sde_csc_cfg cfg;
+		bool set;
+	} csc;
+	struct {
+		struct sde_hw_scaler3_cfg cfg;
+		struct sde_hw_pixel_ext pe;
+		struct sde_hw_inline_pre_downscale_cfg pre_down;
+		enum sde_plane_sclcheck_state check;
+	} scaler;
+};
+
+static void _sde_plane_save_user_cfg(struct sde_plane_state *pstate, int idx,
+		union sde_plane_user_cfg *saved)
+{
+	switch (idx) {
+	case PLANE_PROP_EXCL_RECT_V1:
+		memcpy(&saved->excl_rect, &pstate->excl_rect,
+				sizeof(pstate->excl_rect));
+		break;
+	case PLANE_PROP_CSC_V1:
+	case PLANE_PROP_CSC_DMA_V1:
+		memcpy(&saved->csc.cfg, &pstate->csc_cfg,
+				sizeof(pstate->csc_cfg));
+		saved->csc.set = pstate->csc_usr_ptr != NULL;
+		break;
+	case PLANE_PROP_SCALER_V2:
+		memcpy(&saved->scaler.cfg, &pstate->scaler3_cfg,
+				sizeof(pstate->scaler3_cfg));
+		memcpy(&saved->scaler.pe, &pstate->pixel_ext,
+				sizeof(pstate->pixel_ext));
+		memcpy(&saved->scaler.pre_down, &pstate->pre_down,
+				sizeof(pstate->pre_down));
+		saved->scaler.check = pstate->scaler_check_state;
+		break;
+	default:
+		break;
+	}
+}
+
+/*
+ * Userspace sends these pointer properties again with every full validate,
+ * and each set marks the plane dirty, which reprograms all pipes. Report
+ * whether the copied data is the same as before the set.
+ */
+static bool _sde_plane_user_cfg_unchanged(struct sde_plane_state *pstate,
+		int idx, const union sde_plane_user_cfg *saved)
+{
+	enum sde_plane_sclcheck_state check;
+
+	switch (idx) {
+	case PLANE_PROP_EXCL_RECT_V1:
+		return !memcmp(&saved->excl_rect, &pstate->excl_rect,
+				sizeof(pstate->excl_rect));
+	case PLANE_PROP_CSC_V1:
+	case PLANE_PROP_CSC_DMA_V1:
+		if (saved->csc.set != (pstate->csc_usr_ptr != NULL))
+			return false;
+		return !pstate->csc_usr_ptr || !memcmp(&saved->csc.cfg,
+				&pstate->csc_cfg, sizeof(pstate->csc_cfg));
+	case PLANE_PROP_SCALER_V2:
+		check = pstate->scaler_check_state;
+		if (check != saved->scaler.check &&
+				!(check == SDE_PLANE_SCLCHECK_SCALER_V2_CHECK &&
+				saved->scaler.check == SDE_PLANE_SCLCHECK_SCALER_V2))
+			return false;
+		return !memcmp(&saved->scaler.cfg, &pstate->scaler3_cfg,
+				sizeof(pstate->scaler3_cfg)) &&
+			!memcmp(&saved->scaler.pe, &pstate->pixel_ext,
+				sizeof(pstate->pixel_ext)) &&
+			!memcmp(&saved->scaler.pre_down, &pstate->pre_down,
+				sizeof(pstate->pre_down));
+	default:
+		return false;
+	}
+}
+
 static int sde_plane_atomic_set_property(struct drm_plane *plane,
 		struct drm_plane_state *state, struct drm_property *property,
 		uint64_t val)
 {
 	struct sde_plane *psde = plane ? to_sde_plane(plane) : NULL;
 	struct sde_plane_state *pstate;
+	union sde_plane_user_cfg saved;
+	bool was_dirty = true;
 	int idx, ret = -EINVAL;
 
 	SDE_DEBUG_PLANE(psde, "\n");
@@ -4300,11 +4381,15 @@ static int sde_plane_atomic_set_property(struct drm_plane *plane,
 		SDE_ERROR_PLANE(psde, "invalid state\n");
 	} else {
 		pstate = to_sde_plane_state(state);
+		idx = msm_property_index(&psde->property_info, property);
+		if (idx >= 0 && idx < PLANE_PROP_COUNT) {
+			was_dirty = msm_property_is_dirty(&psde->property_info,
+					&pstate->property_state, idx);
+			_sde_plane_save_user_cfg(pstate, idx, &saved);
+		}
 		ret = msm_property_atomic_set(&psde->property_info,
 				&pstate->property_state, property, val);
 		if (!ret) {
-			idx = msm_property_index(&psde->property_info,
-					property);
 			switch (idx) {
 			case PLANE_PROP_INPUT_FENCE:
 				_sde_plane_set_input_fence(psde, pstate, val);
@@ -4333,6 +4418,11 @@ static int sde_plane_atomic_set_property(struct drm_plane *plane,
 				/* nothing to do */
 				break;
 			}
+
+			if (!was_dirty &&
+					_sde_plane_user_cfg_unchanged(pstate, idx, &saved))
+				msm_property_clear_dirty(&psde->property_info,
+						&pstate->property_state, idx);
 		}
 	}
 

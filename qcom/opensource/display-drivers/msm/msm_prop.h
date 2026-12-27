@@ -302,6 +302,16 @@ int msm_property_set_dirty(struct msm_property_info *info,
 		int property_idx);
 
 /**
+ * msm_property_clear_dirty - drop the dirty flag of a property
+ * @info: Pointer to property info container struct
+ * @property_state: Pointer to property state container struct
+ * @property_idx: Property index
+ */
+void msm_property_clear_dirty(struct msm_property_info *info,
+		struct msm_property_state *property_state,
+		int property_idx);
+
+/**
  * msm_property_is_dirty - check whether a property is dirty
  *	Note: Intended for use during atomic_check before pop_dirty usage
  * @info: Pointer to property info container struct

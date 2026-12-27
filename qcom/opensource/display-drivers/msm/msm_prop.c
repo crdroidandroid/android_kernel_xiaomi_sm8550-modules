@@ -356,6 +356,20 @@ int msm_property_set_dirty(struct msm_property_info *info,
 	return 0;
 }
 
+void msm_property_clear_dirty(struct msm_property_info *info,
+		struct msm_property_state *property_state,
+		int property_idx)
+{
+	if (!info || !property_state || !property_state->values ||
+			property_idx < 0 || property_idx >= info->property_count) {
+		DRM_ERROR("invalid argument(s), idx %d\n", property_idx);
+		return;
+	}
+	mutex_lock(&info->property_lock);
+	list_del_init(&property_state->values[property_idx].dirty_node);
+	mutex_unlock(&info->property_lock);
+}
+
 int msm_property_atomic_set(struct msm_property_info *info,
 		struct msm_property_state *property_state,
 		struct drm_property *property, uint64_t val)
