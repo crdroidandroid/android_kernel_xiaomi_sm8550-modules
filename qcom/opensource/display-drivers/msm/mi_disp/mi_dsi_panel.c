@@ -1459,6 +1459,60 @@ int mi_dsi_panel_update_doze_cmd_locked(struct dsi_panel *panel, u8 value)
 	return rc;
 }
 
+/*
+ * When the panel is already in doze, the M2/M3 doze command starts with a
+ * 0x51 brightness packet before the final target 0x51 packet.  Zeroing the
+ * first packet makes the panel black out briefly on every HBM/LBM switch.
+ * Copy the final target into the first 0x51 packet so the switch is seamless.
+ *
+ * This must only be used while switching between doze levels.  On AOD entry
+ * the panel is still in normal mode with backlight 0, and putting the AOD
+ * brightness into the first packet would briefly light the panel at normal
+ * mode brightness before 0x53 0x24 enables AOD mode.
+ */
+static int mi_dsi_sync_doze_first_51_cmd(struct dsi_panel *panel,
+				enum dsi_cmd_set_type type)
+{
+	struct dsi_display_mode *cur_mode = NULL;
+	struct dsi_panel_cmd_set *cmd_set = NULL;
+	struct dsi_cmd_desc *cmds = NULL;
+	u8 *first_buf = NULL, *last_buf = NULL;
+	u32 i, count;
+
+	if (!panel || !panel->cur_mode || !panel->cur_mode->priv_info) {
+		DISP_ERROR("invalid params\n");
+		return -EINVAL;
+	}
+
+	cur_mode = panel->cur_mode;
+	cmd_set = &cur_mode->priv_info->cmd_sets[type];
+	cmds = cmd_set->cmds;
+	count = cmd_set->count;
+	if (!cmds || !count)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		u8 *buf = (u8 *)cmds[i].msg.tx_buf;
+		size_t len = cmds[i].msg.tx_len;
+
+		if (!buf || len < 3 || buf[0] != 0x51)
+			continue;
+		if (!first_buf)
+			first_buf = buf;
+		last_buf = buf;
+	}
+
+	if (!first_buf || !last_buf || first_buf == last_buf)
+		return -EINVAL;
+
+	first_buf[1] = last_buf[1];
+	first_buf[2] = last_buf[2];
+	DISP_INFO("[%s] sync %s first 0x51 to 0x%02X 0x%02X\n",
+		panel->type, cmd_set_prop_map[type], first_buf[1], first_buf[2]);
+
+	return 0;
+}
+
 int mi_dsi_panel_set_doze_brightness(struct dsi_panel *panel,
 			u32 doze_brightness)
 {
@@ -1486,11 +1540,22 @@ int mi_dsi_panel_set_doze_brightness(struct dsi_panel *panel,
 		mi_dsi_update_backlight_in_aod(panel, false);
 	} else if (panel->mi_cfg.panel_state == PANEL_STATE_ON
 		|| mi_cfg->doze_brightness != doze_brightness) {
+		bool was_in_doze = mi_cfg->panel_state == PANEL_STATE_DOZE_HIGH ||
+			mi_cfg->panel_state == PANEL_STATE_DOZE_LOW;
+
 		if (doze_brightness == DOZE_BRIGHTNESS_HBM) {
 			panel->mi_cfg.panel_state = PANEL_STATE_DOZE_HIGH;
 			if (mi_get_panel_id_by_dsi_panel(panel) == M2_PANEL_PA ||
 				mi_get_panel_id_by_dsi_panel(panel) == M3_PANEL_PA) {
-				mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_MI_DOZE_HBM, 0);
+				if (was_in_doze) {
+					if (mi_dsi_sync_doze_first_51_cmd(panel,
+							DSI_CMD_SET_MI_DOZE_HBM))
+						mi_dsi_update_51_mipi_cmd(panel,
+							DSI_CMD_SET_MI_DOZE_HBM, 0);
+				} else {
+					mi_dsi_update_51_mipi_cmd(panel,
+						DSI_CMD_SET_MI_DOZE_HBM, 0);
+				}
 			}
 			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_HBM);
 			if (rc) {
@@ -1501,7 +1566,15 @@ int mi_dsi_panel_set_doze_brightness(struct dsi_panel *panel,
 			panel->mi_cfg.panel_state = PANEL_STATE_DOZE_LOW;
 			if (mi_get_panel_id_by_dsi_panel(panel) == M2_PANEL_PA ||
 				mi_get_panel_id_by_dsi_panel(panel) == M3_PANEL_PA) {
-				mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_MI_DOZE_LBM, 0);
+				if (was_in_doze) {
+					if (mi_dsi_sync_doze_first_51_cmd(panel,
+							DSI_CMD_SET_MI_DOZE_LBM))
+						mi_dsi_update_51_mipi_cmd(panel,
+							DSI_CMD_SET_MI_DOZE_LBM, 0);
+				} else {
+					mi_dsi_update_51_mipi_cmd(panel,
+						DSI_CMD_SET_MI_DOZE_LBM, 0);
+				}
 			}
 			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_LBM);
 			if (rc) {
